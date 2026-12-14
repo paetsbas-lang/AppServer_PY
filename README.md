@@ -1,8 +1,25 @@
-# Serveur d'applications HTML privé (avec comptes)
+# Mes applications — stockage privé (2 versions)
+
+## 1. Application 100 % HTML : `mes-applications.html`
+
+**Un seul fichier, sans serveur.** Double-cliquez dessus (ou servez-le en HTTPS) : l'application tourne entièrement dans votre navigateur.
+
+- 👤 Comptes avec mot de passe (PBKDF2-SHA256 via l'API WebCrypto), session fermée à la fermeture de l'onglet
+- 📥 Import de fichiers `.html` (bouton ou glisser-déposer, fichiers multiples)
+- 📤 Export : téléchargement `.html` individuel + **sauvegarde complète** en `.json` (réimportable pour restaurer)
+- ▶️ Ouverture de chaque application dans un nouvel onglet (via Blob URL)
+- 🗑️ Suppression, ajout d'un exemple intégré
+- 🔒 Tout est stocké dans le `localStorage` du navigateur, par compte ; rien ne sort de votre machine
+
+**Limites** : stockage ≈ 5 Mo par navigateur ; données liées à ce navigateur (pas de synchro multi-appareils, utilisez la sauvegarde `.json`) ; les comptes ne protègent que contre un accès occasionnel à votre navigateur, pas contre quelqu'un qui a accès à votre session.
+
+Tests : `node test_html_app.js` (shim DOM minimal, sans dépendance).
+
+## 2. Serveur Python : `app.py`
 
 Serveur d'applications en **Python pur (stdlib, aucune dépendance)** : chaque **compte** dispose de son propre espace privé pour stocker ses applications HTML, avec boutons **Importer** et **Exporter**.
 
-## Fonctionnalités
+## Fonctionnalités (serveur)
 
 - 👤 **Comptes utilisateurs** : inscription (`/register`) et connexion (`/login`) ; chaque compte ne voit que **ses** applications
 - 🔒 Mots de passe hachés (PBKDF2-SHA256, 200 000 itérations, sel aléatoire), sessions cookies HttpOnly, CSRF, blocage après 5 tentatives échouées
