@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Démo — Compteur</title>
+<style>
+  body { font-family: system-ui, sans-serif; display: grid; place-items: center; min-height: 100vh; margin: 0; background: #1e293b; color: #f1f5f9; }
+  .box { text-align: center; background: #334155; padding: 3rem; border-radius: 16px; }
+  #count { font-size: 4rem; display: block; margin-bottom: 1rem; }
+  button { font-size: 1.2rem; padding: .6rem 1.4rem; margin: .25rem; border: 0; border-radius: 8px; cursor: pointer; background: #3b82f6; color: white; }
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>Application de démonstration</h1>
+  <span id="count">0</span>
+  <div>
+    <button onclick="change(1)">+1</button>
+    <button onclick="change(-1)">-1</button>
+    <button onclick="count = 0; render()">Reset</button>
+  </div>
+</div>
+<script>
+  let count = 0;
+  function change(d) { count += d; render(); }
+  function render() { document.getElementById('count').textContent = count; }
+</script>
+</body>
+</html>
