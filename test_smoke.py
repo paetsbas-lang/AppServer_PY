@@ -1,6 +1,5 @@
 import http.client
 import io
-import json
 import re
 import zipfile
 
@@ -45,42 +44,67 @@ def check(label, ok, extra=""):
         failures.append(label)
 
 
-# 1. Sans session -> 401
-status, _, _, _ = req("GET", "/")
-check("acces refuse sans session", status == 401)
+# 1. Sans session -> redirection vers /login
+status, loc, _, _ = req("GET", "/")
+check("acces sans session redirige vers login", status == 303 and loc == "/login")
 
-# 2. Mauvais mot de passe -> 401
-body, headers = multipart({"password": (None, "wrong")})
+# 2. Page d'inscription accessible
+status, _, _, data = req("GET", "/register")
+check("page inscription affichee", status == 200 and b"Creer un compte" in data)
+
+# 3. Inscription : mot de passe trop court refuse
+body, headers = multipart({"username": (None, "alice"), "password": (None, "123")})
+status, _, _, data = req("POST", "/register", body, headers)
+check("mot de passe trop court refuse", status == 400)
+
+# 4. Inscription : identifiant invalide refuse
+body, headers = multipart({"username": (None, "a!b@c"), "password": (None, "secret123")})
+status, _, _, data = req("POST", "/register", body, headers)
+check("identifiant invalide refuse", status == 400)
+
+# 5. Inscription valide -> session creee
+body, headers = multipart({"username": (None, "alice"), "password": (None, "secret123")})
+status, loc, set_cookie, _ = req("POST", "/register", body, headers)
+alice_cookie = re.search(r"session=([0-9a-f]+)", set_cookie).group(1)
+check("inscription valide", status == 303 and loc == "/" and bool(alice_cookie))
+
+# 6. Doublon refuse
+body, headers = multipart({"username": (None, "alice"), "password": (None, "autre456")})
+status, _, _, _ = req("POST", "/register", body, headers)
+check("doublon refuse", status == 400)
+
+# 7. Mauvais mot de passe -> 401
+body, headers = multipart({"username": (None, "alice"), "password": (None, "mauvais")})
 status, _, _, _ = req("POST", "/login", body, headers)
 check("mauvais mot de passe refuse", status == 401)
 
-# 3. Bon mot de passe -> 303 + cookie
-body, headers = multipart({"password": (None, "test123")})
+# 8. Connexion valide
+body, headers = multipart({"username": (None, "alice"), "password": (None, "secret123")})
 status, _, set_cookie, _ = req("POST", "/login", body, headers)
 cookie = re.search(r"session=([0-9a-f]+)", set_cookie).group(1)
-check("connexion acceptee", status == 303 and bool(cookie))
+check("connexion valide", status == 303 and bool(cookie))
 
-# 4. Dashboard
+# 9. Dashboard : vide, avec nom du compte
 status, _, _, data = req("GET", "/", cookie=cookie)
-check("dashboard affiche", status == 200 and b"Mes applications" in data)
+check("dashboard affiche le compte", status == 200 and b"compte alice" in data)
 csrf = re.search(rb'name="csrf" value="([0-9a-f]+)"', data).group(1).decode()
 
-# 5. Import avec CSRF invalide -> 403
+# 10. Import avec CSRF invalide -> 403
 with open("examples/demo-app/index.html", "rb") as fh:
     html_bytes = fh.read()
 body, headers = multipart({"csrf": (None, "INVALID"), "file": ("demo.html", html_bytes)})
 status, _, _, _ = req("POST", "/import", body, headers, cookie)
 check("import refuse sans CSRF", status == 403)
 
-# 6. Import .html valide -> 303
+# 11. Import .html valide -> 303, avec nom personnalise
 body, headers = multipart({"csrf": (None, csrf), "name": (None, "Demo HTML"), "file": ("demo.html", html_bytes)})
 status, _, _, _ = req("POST", "/import", body, headers, cookie)
 check("import .html accepte", status == 303)
 status, _, _, data = req("GET", "/", cookie=cookie)
 app1 = re.search(rb'href="/apps/([0-9a-f]{16})/"', data).group(1).decode()
-check("application listee", b"Demo HTML" in data)
+check("application listee avec son nom", b"Demo HTML" in data)
 
-# 7. Import .zip
+# 12. Import .zip
 buf = io.BytesIO()
 with zipfile.ZipFile(buf, "w") as zf:
     zf.writestr("demo-app/index.html", html_bytes)
@@ -90,38 +114,49 @@ body, headers = multipart({"csrf": (None, csrf), "file": ("demo.zip", buf.getval
 status, _, _, _ = req("POST", "/import", body, headers, cookie)
 check("import .zip accepte", status == 303)
 status, _, _, data = req("GET", "/", cookie=cookie)
-ids = re.findall(rb'href="/apps/([0-9a-f]{16})/"', data)
-app2 = [i.decode() for i in ids if i.decode() != app1][0]
+ids = [i.decode() for i in re.findall(rb'href="/apps/([0-9a-f]{16})/"', data)]
+app2 = [i for i in ids if i != app1][0]
 
-# 8. Ouverture de l'app zip : index remonte, assets servis
+# 13. Ouverture de l'app zip : index remonte, assets servis
 status, _, _, data = req("GET", "/apps/%s/" % app2, cookie=cookie)
 check("index.html servi", status == 200 and "démonstration".encode("utf-8") in data)
 status, _, _, data = req("GET", "/apps/%s/style.css" % app2, cookie=cookie)
 check("asset css servi", status == 200 and b"margin" in data)
 
-# 9. Traversee de chemin -> 404
+# 14. Traversee de chemin -> 404
 status, _, _, _ = req("GET", "/apps/%s/../../app.py" % app2, cookie=cookie)
 check("traversee de chemin bloquee", status == 404)
 
-# 10. Export -> zip valide avec les fichiers, sans metadata.json
+# 15. Export -> zip valide sans metadata.json
 status, _, disp, data = req("GET", "/export/%s" % app2, cookie=cookie)
 zf = zipfile.ZipFile(io.BytesIO(data))
 names = zf.namelist()
 check("export zip valide", status == 200 and "index.html" in names and "style.css" in names
       and "metadata.json" not in names, str(names))
 
-# 11. Suppression
+# 16. Isolement entre comptes : bob ne voit pas les apps d'alice
+body, headers = multipart({"username": (None, "bob"), "password": (None, "secret456")})
+status, _, set_cookie, _ = req("POST", "/register", body, headers)
+bob_cookie = re.search(r"session=([0-9a-f]+)", set_cookie).group(1)
+status, _, _, bob_data = req("GET", "/apps/%s/" % app2, cookie=bob_cookie)
+check("app d'un autre compte inaccessible", status == 404)
+status, _, _, bob_data = req("GET", "/export/%s" % app2, cookie=bob_cookie)
+check("export d'un autre compte inaccessible", status == 404)
+status, _, _, bob_data = req("GET", "/", cookie=bob_cookie)
+check("dashboard de bob vide", status == 200 and b"Aucune application" in bob_data)
+
+# 17. Suppression
 body, headers = multipart({"csrf": (None, csrf)})
 status, _, _, _ = req("POST", "/delete/%s" % app1, body, headers, cookie)
 check("suppression acceptee", status == 303)
 status, _, _, data = req("GET", "/", cookie=cookie)
 check("application supprimee", ("Demo HTML".encode() not in data))
 
-# 12. Deconnexion puis acces refuse
+# 18. Deconnexion puis acces refuse
 body, headers = multipart({"csrf": (None, csrf)})
 status, _, _, _ = req("POST", "/logout", body, headers, cookie)
 status, _, _, _ = req("GET", "/", cookie=cookie)
-check("deconnexion effective", status == 401)
+check("deconnexion effective", status == 303)
 
 print()
 if failures:

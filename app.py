@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Serveur d'applications HTML privees.
+"""Serveur d'applications HTML prive avec comptes utilisateurs.
 
-Stocke des applications HTML (fichier .html ou archive .zip), protegees
-par mot de passe, avec boutons d'import et d'export.
+Chaque compte possede son propre espace de stockage pour ses applications
+HTML (fichier .html ou archive .zip), avec boutons d'import et d'export.
 
 Utilisation :
     python3 app.py
 Variables d'environnement :
-    HOST                  adresse d'ecoute (defaut 127.0.0.1)
-    PORT                  port d'ecoute (defaut 8000)
-    APP_SERVER_PASSWORD   mot de passe d'acces (defaut "changeme")
+    HOST               adresse d'ecoute (defaut 127.0.0.1)
+    PORT               port d'ecoute (defaut 8000)
+    ALLOW_REGISTRATION 0 pour desactiver la creation de comptes (defaut 1)
 """
 
+import hashlib
+import hmac
 import html
 import io
 import json
@@ -31,24 +33,104 @@ from urllib.parse import quote, unquote, urlparse
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 APPS_DIR = os.path.join(DATA_DIR, "apps")
+USERS_FILE = os.path.join(DATA_DIR, "users.json")
 SESSION_TTL = 12 * 3600
 MAX_UPLOAD = 200 * 1024 * 1024
 MAX_ZIP_UNCOMPRESSED = 500 * 1024 * 1024
+PBKDF2_ITERATIONS = 200_000
+MAX_FAILED_LOGINS = 5
+LOCKOUT_SECONDS = 60
 
 HOST = os.environ.get("HOST", "127.0.0.1")
-PORT = int(os.environ.get("PORT", "8000"))
-PASSWORD = os.environ.get("APP_SERVER_PASSWORD", "changeme")
+ALLOW_REGISTRATION = os.environ.get("ALLOW_REGISTRATION", "1") != "0"
 
 os.makedirs(APPS_DIR, exist_ok=True)
 
 _sessions = {}
+_failed_logins = {}
 _lock = threading.Lock()
+_users_lock = threading.Lock()
 
 
-def create_session():
+def load_users():
+    if not os.path.isfile(USERS_FILE):
+        return {}
+    try:
+        with open(USERS_FILE, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_users(users):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = USERS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(users, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, USERS_FILE)
+
+
+def hash_password(password, salt_hex=None):
+    salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return salt.hex(), digest.hex()
+
+
+def create_user(username, password):
+    username = username.strip().lower()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,31}", username):
+        raise ValueError("Identifiant invalide : 2 a 32 caracteres (lettres, chiffres, . _ -).")
+    if len(password) < 6:
+        raise ValueError("Le mot de passe doit contenir au moins 6 caracteres.")
+    with _users_lock:
+        users = load_users()
+        if username in users:
+            raise ValueError("Cet identifiant existe deja.")
+        salt_hex, hash_hex = hash_password(password)
+        users[username] = {"salt": salt_hex, "hash": hash_hex, "created": int(time.time())}
+        save_users(users)
+    os.makedirs(os.path.join(APPS_DIR, username), exist_ok=True)
+    return username
+
+
+def verify_user(username, password):
+    username = (username or "").strip().lower()
+    users = load_users()
+    user = users.get(username)
+    if not user:
+        return None
+    _salt_hex, hash_hex = hash_password(password, user["salt"])
+    if hmac.compare_digest(hash_hex, user["hash"]):
+        return username
+    return None
+
+
+def register_failed_login(username):
+    entry = _failed_logins.get(username, [0, 0.0])
+    entry[0] += 1
+    if entry[0] >= MAX_FAILED_LOGINS:
+        entry = [0, time.time() + LOCKOUT_SECONDS]
+    _failed_logins[username] = entry
+    return entry[1]
+
+
+def login_locked_until(username):
+    entry = _failed_logins.get(username)
+    return entry[1] if entry and entry[1] > time.time() else None
+
+
+def clear_failed_logins(username):
+    _failed_logins.pop(username, None)
+
+
+def create_session(username):
     token = secrets.token_hex(32)
     with _lock:
-        _sessions[token] = {"expires": time.time() + SESSION_TTL, "csrf": secrets.token_hex(16)}
+        _sessions[token] = {
+            "expires": time.time() + SESSION_TTL,
+            "csrf": secrets.token_hex(16),
+            "user": username,
+        }
     return token
 
 
@@ -69,12 +151,17 @@ def destroy_session(token):
         _sessions.pop(token, None)
 
 
-def list_apps():
+def user_dir(username):
+    return os.path.join(APPS_DIR, username)
+
+
+def list_apps(username):
     apps = []
-    if not os.path.isdir(APPS_DIR):
+    directory = user_dir(username)
+    if not os.path.isdir(directory):
         return apps
-    for app_id in sorted(os.listdir(APPS_DIR)):
-        meta_path = os.path.join(APPS_DIR, app_id, "metadata.json")
+    for app_id in sorted(os.listdir(directory)):
+        meta_path = os.path.join(directory, app_id, "metadata.json")
         if os.path.isfile(meta_path):
             try:
                 with open(meta_path, encoding="utf-8") as fh:
@@ -84,10 +171,10 @@ def list_apps():
     return apps
 
 
-def get_app(app_id):
+def get_app(username, app_id):
     if not re.fullmatch(r"[0-9a-f]{16}", app_id or ""):
         return None
-    app_dir = os.path.join(APPS_DIR, app_id)
+    app_dir = os.path.join(user_dir(username), app_id)
     meta_path = os.path.join(app_dir, "metadata.json")
     if not os.path.isfile(meta_path):
         return None
@@ -120,7 +207,7 @@ def extract_zip(zf, dest_dir):
 
 
 def normalize_app_dir(directory):
-    """Renvoie le fichier d'entree de l'application, en normalisant l'arborescence."""
+    """Renvoie une erreur eventuelle, en normalisant l'arborescence de l'application."""
     entries = [e for e in os.listdir(directory) if e != "metadata.json"]
     if len(entries) == 1 and os.path.isdir(os.path.join(directory, entries[0])):
         inner = os.path.join(directory, entries[0])
@@ -137,10 +224,10 @@ def normalize_app_dir(directory):
     return "Aucun index.html trouve a la racine de l'application."
 
 
-def import_app(display_name, upload_name, payload):
+def import_app(username, display_name, upload_name, payload):
     app_id = secrets.token_hex(8)
     tmp_dir = tempfile.mkdtemp(dir=DATA_DIR)
-    app_dir = os.path.join(APPS_DIR, app_id)
+    app_dir = os.path.join(user_dir(username), app_id)
     try:
         lower = (upload_name or "").lower()
         if lower.endswith(".zip"):
@@ -157,7 +244,9 @@ def import_app(display_name, upload_name, payload):
         else:
             raise ValueError("Format non supporte : envoyez un fichier .html ou .zip")
         tmp_dir = None
-        name = (display_name or "").strip() or os.path.splitext(os.path.basename(upload_name or "application"))[0] or "application"
+        name = (display_name or "").strip() \
+            or os.path.splitext(os.path.basename(upload_name or "application"))[0] \
+            or "application"
         with open(os.path.join(app_dir, "metadata.json"), "w", encoding="utf-8") as fh:
             json.dump({"id": app_id, "name": name, "created": int(time.time())}, fh, ensure_ascii=False)
         return app_id
@@ -237,6 +326,7 @@ PAGE = """<!DOCTYPE html>
   .error {{ color: #ff8fa0; margin-top: .75rem; }}
   .empty {{ color: #8b94a7; }}
   form.inline {{ display: inline; }}
+  a.link {{ color: #7fa7ff; }}
 </style>
 </head>
 <body>
@@ -249,18 +339,40 @@ def page(title, body):
     return PAGE.format(title=html.escape(title), body=body)
 
 
-def login_page(error=""):
+def login_page(error="", notice=""):
     message = '<p class="error">%s</p>' % html.escape(error) if error else ""
+    info = '<p style="color:#7fe0a7">%s</p>' % html.escape(notice) if notice else ""
+    register = '<p><a class="link" href="/register">Creer un compte</a></p>' if ALLOW_REGISTRATION else ""
     return page("Connexion", """
 <h1>Serveur d'applications prive</h1>
 <div class="card">
   <form method="post" action="/login">
+    <label for="username">Identifiant</label>
+    <input type="text" id="username" name="username" autofocus required autocomplete="username">
     <label for="password">Mot de passe</label>
-    <input type="password" id="password" name="password" autofocus required>
+    <input type="password" id="password" name="password" required autocomplete="current-password">
     <label>&nbsp;</label>
     <button type="submit">Se connecter</button>
   </form>
+  %s%s%s
+</div>""" % (message, info, register))
+
+
+def register_page(error=""):
+    message = '<p class="error">%s</p>' % html.escape(error) if error else ""
+    return page("Creer un compte", """
+<h1>Creer un compte</h1>
+<div class="card">
+  <form method="post" action="/register">
+    <label for="username">Identifiant (2 a 32 caracteres)</label>
+    <input type="text" id="username" name="username" autofocus required autocomplete="username">
+    <label for="password">Mot de passe (6 caracteres minimum)</label>
+    <input type="password" id="password" name="password" required autocomplete="new-password">
+    <label>&nbsp;</label>
+    <button type="submit">Creer le compte</button>
+  </form>
   %s
+  <p><a class="link" href="/login">Deja un compte ? Se connecter</a></p>
 </div>""" % message)
 
 
@@ -291,7 +403,7 @@ def dashboard(session, apps, message="", error=""):
         '<p class="empty">Aucune application stockee. Importez votre premier fichier .html ou .zip ci-dessus.</p>'
     return page("Mes applications", """
 <div style="display:flex;justify-content:space-between;align-items:center">
-  <h1>Mes applications</h1>
+  <h1>Mes applications <small style="color:#8b94a7;font-size:.9rem">— compte %s</small></h1>
   <form method="post" action="/logout">
     <input type="hidden" name="csrf" value="%s">
     <button type="submit" class="secondary">Deconnexion</button>
@@ -313,11 +425,11 @@ def dashboard(session, apps, message="", error=""):
 </div>
 %s
 %s
-""" % (session["csrf"], session["csrf"], notice, listing))
+""" % (html.escape(session["user"]), session["csrf"], session["csrf"], notice, listing))
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "ServeurApps/1.0"
+    server_version = "ServeurApps/2.0"
 
     def log_message(self, fmt, *args):
         sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
@@ -362,7 +474,7 @@ class Handler(BaseHTTPRequestHandler):
     def require_auth(self):
         token, session = self.current_session()
         if not session:
-            self.send_html(401, login_page("Session expiree ou accès refuse. Connectez-vous."))
+            self.redirect("/login")
             return None, None
         return token, session
 
@@ -373,7 +485,18 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
 
         if path == "/login":
-            self.send_html(200, login_page())
+            token, session = self.current_session()
+            if session:
+                self.redirect("/")
+            else:
+                self.send_html(200, login_page())
+            return
+
+        if path == "/register":
+            if not ALLOW_REGISTRATION:
+                self.send_html(403, page("Refuse", "<h1>Creation de comptes desactivee</h1>"))
+                return
+            self.send_html(200, register_page())
             return
 
         token, session = self.require_auth()
@@ -381,7 +504,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/" or path == "/apps":
-            self.send_html(200, dashboard(session, list_apps()))
+            self.send_html(200, dashboard(session, list_apps(session["user"])))
             return
 
         if path == "/logout":
@@ -391,7 +514,7 @@ class Handler(BaseHTTPRequestHandler):
 
         match = re.fullmatch(r"/export/([0-9a-f]{16})", path)
         if match:
-            found = get_app(match.group(1))
+            found = get_app(session["user"], match.group(1))
             if not found:
                 self.send_html(404, page("Introuvable", "<h1>Application introuvable</h1>"))
                 return
@@ -404,11 +527,11 @@ class Handler(BaseHTTPRequestHandler):
 
         match = re.fullmatch(r"/apps/([0-9a-f]{16})(/.*)?", path)
         if match:
-            found = get_app(match.group(1))
+            found = get_app(session["user"], match.group(1))
             if not found:
                 self.send_html(404, page("Introuvable", "<h1>Application introuvable</h1>"))
                 return
-            app_id, app_dir, _meta = found
+            _app_id, app_dir, _meta = found
             relative = unquote(match.group(2) or "/").lstrip("/")
             if not relative or relative.endswith("/"):
                 relative = (relative + "index.html").lstrip("/")
@@ -434,14 +557,38 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/login":
             fields = parse_multipart(self.headers.get("Content-Type", ""), self.read_body())
-            if fields.get("password", {}).get("data", b"").decode() == PASSWORD:
-                self.redirect("/", create_session())
+            username = fields.get("username", {}).get("data", b"").decode().strip().lower()
+            locked = login_locked_until(username)
+            if locked:
+                self.send_html(429, login_page(error="Trop de tentatives. Reessayez dans %d secondes."
+                                                        % max(1, int(locked - time.time()))))
+                return
+            verified = verify_user(username, fields.get("password", {}).get("data", b"").decode())
+            if verified:
+                clear_failed_logins(username)
+                self.redirect("/", create_session(verified))
             else:
-                self.send_html(401, login_page("Mot de passe incorrect."))
+                register_failed_login(username)
+                self.send_html(401, login_page(error="Identifiant ou mot de passe incorrect."))
+            return
+
+        if path == "/register":
+            if not ALLOW_REGISTRATION:
+                self.send_html(403, page("Refuse", "<h1>Creation de comptes desactivee</h1>"))
+                return
+            fields = parse_multipart(self.headers.get("Content-Type", ""), self.read_body())
+            username = fields.get("username", {}).get("data", b"").decode()
+            password = fields.get("password", {}).get("data", b"").decode()
+            try:
+                created = create_user(username, password)
+            except ValueError as exc:
+                self.send_html(400, register_page(error=str(exc)))
+                return
+            self.redirect("/", create_session(created))
             return
 
         if not session:
-            self.send_html(401, login_page("Session expiree. Connectez-vous."))
+            self.send_html(401, login_page(error="Session expiree. Connectez-vous."))
             return
 
         if path == "/logout":
@@ -460,13 +607,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             upload = fields.get("file")
             if not upload or not upload.get("filename"):
-                self.send_html(400, dashboard(session, list_apps(), error="Aucun fichier recu."))
+                self.send_html(400, dashboard(session, list_apps(session["user"]),
+                                              error="Aucun fichier recu."))
                 return
             try:
-                app_id = import_app(fields.get("name", {}).get("data", b"").decode(),
-                                    upload["filename"], upload["data"])
+                import_app(session["user"],
+                           fields.get("name", {}).get("data", b"").decode(),
+                           upload["filename"], upload["data"])
             except (ValueError, zipfile.BadZipFile, OSError) as exc:
-                self.send_html(400, dashboard(session, list_apps(), error=str(exc)))
+                self.send_html(400, dashboard(session, list_apps(session["user"]), error=str(exc)))
                 return
             self.redirect("/")
             return
@@ -477,7 +626,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self.check_csrf(session, fields):
                 self.send_html(403, page("Refuse", "<h1>Token CSRF invalide</h1>"))
                 return
-            found = get_app(match.group(1))
+            found = get_app(session["user"], match.group(1))
             if found:
                 shutil.rmtree(found[1], ignore_errors=True)
             self.redirect("/")
@@ -487,10 +636,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print("Serveur demarre sur http://%s:%d" % (HOST, PORT))
-    if PASSWORD == "changeme":
-        print("ATTENTION : mot de passe par defaut. Definissez APP_SERVER_PASSWORD.")
+    server = ThreadingHTTPServer((HOST, int(os.environ.get("PORT", "8000"))), Handler)
+    print("Serveur demarre sur http://%s:%d" % (HOST, server.server_address[1]))
+    print("Creation de comptes : %s" % ("activee" if ALLOW_REGISTRATION else "desactivee"))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
